@@ -112,10 +112,10 @@ function runSearch(payload) {
   });
 }
 
-function runTaskCreate(payload, callbackUrl) {
+function runTaskCreate(payload, callbackUrl, runCallbackUrl) {
   const runner = path.join(__dirname, 'runner.js');
   if (!fs.existsSync(runner)) throw new Error(`Runner is missing at ${runner}; reinstall AICompare WebBridge`);
-  const args = [runner, '--mode', 'task-create', '--task-json', JSON.stringify(payload), '--callback-url', callbackUrl];
+  const args = [runner, '--mode', 'task-create', '--task-json', JSON.stringify(payload), '--callback-url', callbackUrl, '--run-callback-url', runCallbackUrl];
   if (payload.extension_id) args.push('--extension-id', String(payload.extension_id));
   if (payload.browser_app) args.push('--browser-app', String(payload.browser_app));
   return new Promise((resolve, reject) => {
@@ -141,9 +141,11 @@ function createServer(addr, dependencies = {}) {
   let active = 0;
   const tasks = new Map();
   const taskCallbacks = new Map();
+  const taskRunCallbacks = new Map();
   const startedAt = Date.now();
   const server = http.createServer(async (req, res) => {
-    const callbackMatch = new URL(req.url, `http://${addr.host}:${addr.port}`).pathname.match(/^\/task-callback\/([a-f0-9-]+)$/i);
+    const callbackPath = new URL(req.url, `http://${addr.host}:${addr.port}`).pathname;
+    const callbackMatch = callbackPath.match(/^\/(task-callback|task-run-callback)\/([a-f0-9-]+)$/i);
     if (callbackMatch && req.method === 'OPTIONS') {
       const origin = String(req.headers.origin || '');
       if (!/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return json(res, 403, { ok: false, error: 'invalid extension origin' });
@@ -159,18 +161,27 @@ function createServer(addr, dependencies = {}) {
     if (callbackMatch && req.method === 'POST') {
       const origin = String(req.headers.origin || '');
       if (!/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return json(res, 403, { ok: false, error: 'invalid extension origin' });
-      const nonce = callbackMatch[1];
-      const taskId = taskCallbacks.get(nonce);
+      const isRunCallback = callbackMatch[1].toLowerCase() === 'task-run-callback';
+      const nonce = callbackMatch[2];
+      const callbackMap = isRunCallback ? taskRunCallbacks : taskCallbacks;
+      const taskId = callbackMap.get(nonce);
       if (!taskId) return json(res, 404, { ok: false, error: 'task callback not found' });
       try {
         const payload = await readJson(req, 64 * 1024);
         const existing = tasks.get(taskId);
-        if (existing?.status === 'pending') {
+        if (!isRunCallback && existing?.status === 'pending') {
           tasks.set(taskId, payload?.ok === true
-            ? { ...existing, status: 'completed', completedAt: new Date().toISOString(), task: payload.task }
+            ? { ...existing, status: 'saved', savedAt: new Date().toISOString(), task: payload.task }
             : { ...existing, status: 'error', completedAt: new Date().toISOString(), error: String(payload?.error || 'Task creation failed') });
+        } else if (isRunCallback && existing && payload?.taskId === taskId) {
+          const result = payload.result && typeof payload.result === 'object' ? payload.result : {};
+          tasks.set(taskId, payload?.ok === true
+            ? { ...existing, status: 'completed', completedAt: new Date().toISOString(), result }
+            : { ...existing, status: 'error', completedAt: new Date().toISOString(), error: String(payload?.error || 'Task execution failed') });
         }
-        taskCallbacks.delete(nonce);
+        // Run callback nonces remain valid for recurring daily tasks so each
+        // execution can publish its latest result. Creation callbacks stay one-shot.
+        if (!isRunCallback) callbackMap.delete(nonce);
         res.writeHead(200, { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Vary': 'Origin', 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true }));
       } catch (error) {
@@ -212,14 +223,18 @@ function createServer(addr, dependencies = {}) {
         if (runMode === 'scheduled' && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(time)) return json(res, 400, { ok: false, error: 'scheduled tasks require local time in HH:MM format' });
         const taskId = `task_${crypto.randomUUID()}`;
         const nonce = crypto.randomUUID();
-        const task = { id: taskId, query, models, runMode, time: runMode === 'scheduled' ? time : '', sendEmail: false, email: '', enabled: true };
+        const runNonce = crypto.randomUUID();
+        const task = { id: taskId, query, models, runMode, time: runMode === 'scheduled' ? time : '', billingSource: 'bridge', sendEmail: false, email: '', enabled: true };
         tasks.set(taskId, { taskId, status: 'pending', createdAt: new Date().toISOString() });
         taskCallbacks.set(nonce, taskId);
+        taskRunCallbacks.set(runNonce, taskId);
         const callbackPort = Number(server.address()?.port) || addr.port;
         const callbackUrl = `http://127.0.0.1:${callbackPort}/task-callback/${nonce}`;
+        const runCallbackUrl = `http://127.0.0.1:${callbackPort}/task-run-callback/${runNonce}`;
         const create = dependencies.runTaskCreate || runTaskCreate;
-        create({ ...task, extension_id: payload.extension_id, browser_app: payload.browser_app }, callbackUrl).catch((error) => {
+        create({ ...task, bridgeRunCallback: runCallbackUrl, extension_id: payload.extension_id, browser_app: payload.browser_app }, callbackUrl, runCallbackUrl).catch((error) => {
           taskCallbacks.delete(nonce);
+          taskRunCallbacks.delete(runNonce);
           tasks.set(taskId, { taskId, status: 'error', completedAt: new Date().toISOString(), error: error.message });
         });
         return json(res, 202, { ok: true, task_id: taskId, status: 'pending', status_url: `/tasks/${taskId}` });
@@ -314,6 +329,7 @@ async function createTask(args) {
   const timeIndex = args.indexOf('--time');
   const time = timeIndex >= 0 ? String(args[timeIndex + 1] || '').trim() : '';
   const extensionIndex = args.indexOf('--extension-id');
+  const waitRequested = args.includes('--wait');
   const extensionId = extensionIndex >= 0 ? String(args[extensionIndex + 1] || '').trim() : DEFAULT_EXTENSION_ID;
   if (!query) throw new Error('Usage: aicompare-webbridge task create --query "..." --sites "ChatGPT,Gemini" --mode immediate|scheduled [--time HH:MM]');
   if (!['immediate', 'scheduled'].includes(runMode)) throw new Error('--mode must be immediate or scheduled');
@@ -322,11 +338,27 @@ async function createTask(args) {
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     const task = await requestJson('GET', started.status_url);
-    if (task.status === 'completed') return process.stdout.write(`${JSON.stringify(task)}\n`);
+    if (task.status === 'saved' || task.status === 'completed') {
+      if (!waitRequested) return process.stdout.write(`${JSON.stringify(task)}\n`);
+      return waitForTask(task.taskId);
+    }
     if (task.status === 'error') throw new Error(task.error || 'Task creation failed');
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error('Timed out waiting for AI Compare to save the task. Keep the extension task page open and retry.');
+}
+
+async function waitForTask(taskId) {
+  if (!taskId) throw new Error('task id is required');
+  while (true) {
+    const task = await requestJson('GET', `/tasks/${encodeURIComponent(taskId)}`);
+    if (task.status === 'completed' || task.status === 'error') {
+      process.stdout.write(`${JSON.stringify(task)}\n`);
+      if (task.status === 'error' || task.result?.status === 'failed' || task.result?.status === 'blocked') process.exitCode = 1;
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 }
 
 async function cli() {
@@ -339,7 +371,8 @@ async function cli() {
   if (command === 'stop') { const pid = readPid(); if (pid) process.kill(pid, 'SIGTERM'); return; }
   if (command === 'search') return search(rest);
   if (command === 'task' && rest[0] === 'create') return createTask(rest.slice(1));
-  process.stdout.write('Usage: aicompare-webbridge start [--foreground] [--addr 127.0.0.1:10087]\n       aicompare-webbridge task create --query "..." --sites "ChatGPT,Gemini" --mode immediate|scheduled [--time HH:MM]\n');
+  if (command === 'task' && rest[0] === 'wait') return waitForTask(rest[1]);
+  process.stdout.write('Usage: aicompare-webbridge start [--foreground] [--addr 127.0.0.1:10087]\n       aicompare-webbridge task create --query "..." --sites "ChatGPT,Gemini" --mode immediate|scheduled [--time HH:MM] [--wait]\n       aicompare-webbridge task wait <task_id>\n');
 }
 
 if (require.main === module) cli().catch((error) => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });

@@ -170,10 +170,11 @@ function buildExtensionUrl(extensionId, query, sites, extraParams = {}) {
   return `chrome-extension://${extensionId}/iframe/iframe.html?${params.toString()}`;
 }
 
-function buildScheduledTaskUrl(extensionId, task, callbackUrl) {
+function buildScheduledTaskUrl(extensionId, task, callbackUrl, runCallbackUrl) {
   const params = new URLSearchParams({
     bridge_task: JSON.stringify(task),
-    bridge_callback: String(callbackUrl || '')
+    bridge_callback: String(callbackUrl || ''),
+    bridge_run_callback: String(runCallbackUrl || '')
   });
   return `chrome-extension://${extensionId}/scheduler/tasks.html?${params.toString()}`;
 }
@@ -194,9 +195,11 @@ function validateTaskCreateRequest(raw) {
     models,
     runMode,
     time: runMode === 'scheduled' ? time : '',
+    billingSource: 'bridge',
     sendEmail: false,
     email: '',
-    enabled: true
+    enabled: true,
+    ...(raw?.bridgeRunCallback ? { bridgeRunCallback: String(raw.bridgeRunCallback) } : {})
   };
 }
 
@@ -205,8 +208,11 @@ async function runTaskCreateMode(args) {
   if (!extensionId) throw new Error('No extension id available. Pass --extension-id or set AI_COMPARE_EXTENSION_ID.');
   const task = validateTaskCreateRequest(JSON.parse(String(args['task-json'] || '{}')));
   const callbackUrl = String(args['callback-url'] || '');
+  const runCallbackUrl = String(args['run-callback-url'] || '');
   if (!callbackUrl) throw new Error('Missing task callback URL');
-  const url = buildScheduledTaskUrl(extensionId, task, callbackUrl);
+  if (!runCallbackUrl) throw new Error('Missing task completion callback URL');
+  task.bridgeRunCallback = runCallbackUrl;
+  const url = buildScheduledTaskUrl(extensionId, task, callbackUrl, runCallbackUrl);
   openUrlInBrowser(url, args['browser-app']);
   return { ok: true, extensionId, extensionUrl: url, taskId: task.id };
 }
@@ -602,7 +608,10 @@ async function runGuiMode(args, query, sites) {
       openclaw_wait_iframes_ms: waitIframesMs,
       // 给"点开分享弹层取链接 + 生成云端汇总页"留的预算。
       // 这段发生在所有站点答完之后，所以要额外加在等回调的时间上。
-      openclaw_share_budget_ms: shareBudgetMs
+      openclaw_share_budget_ms: shareBudgetMs,
+      // Ask the extension to close only this agent-triggered compare tab after
+      // its final callback has been delivered. The extension owns the tab ID.
+      agent_close_tab: shouldReadBack ? '1' : ''
     }
   );
   let openedBrowser = false;

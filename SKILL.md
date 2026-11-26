@@ -38,7 +38,9 @@ aicompare-webbridge task create --query "<user query>" --sites "ChatGPT,Gemini" 
 - `--sites` must name one or more models enabled in the user's extension.
 - `--mode immediate` saves the task and starts one run immediately.
 - `--mode scheduled` creates a task that runs daily at `HH:MM` in the computer's local time zone. The browser must be running for the extension alarm to execute it.
-- The command waits for the extension to confirm the task was saved and prints the created task record. Report the selected mode and local run time to the user.
+- The command waits for the extension to confirm the task was saved and prints its `task_id`. Report the selected mode and local run time to the user.
+- For an immediate task whose result is needed in the same turn, add `--wait`; the command returns the final result JSON.
+- For a task already created, use `aicompare-webbridge task wait <task_id>` to wait for its next execution and return its final state (`ok`, `partial`, `failed`, or `blocked`). The Bridge daemon must remain running until that callback arrives.
 
 ## Result fields
 

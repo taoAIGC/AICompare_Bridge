@@ -41,6 +41,7 @@ aicompare-webbridge search --query "你好世界" --sites "ChatGPT,Gemini"
 ```
 
 The daemon accepts an optional `source` field in its `/command` payload to label the caller; it defaults to `webbridge`.
+With an extension build that supports `agent_close_tab`, a GUI search closes only the compare tab opened for that CLI run after the final callback is delivered. This does not affect `--open-only`, ordinary extension tabs, or scheduled-task pages.
 
 ## Create a task
 
@@ -56,7 +57,23 @@ Create a daily task at a local clock time:
 aicompare-webbridge task create --query "北京天气" --sites "豆包,元宝" --mode scheduled --time 09:00
 ```
 
-The command opens the extension's task page and returns only after the extension confirms that it saved the task. Scheduled tasks use the extension's existing alarm scheduler and the computer's local time zone; Chrome must be running when they are due. Immediate tasks run once after saving.
+The command opens the extension's task page and returns after the extension confirms that it saved the task. Its JSON includes a `task_id`; the Bridge then receives execution results (`ok`, `partial`, `failed`, or `blocked`) from the extension.
+
+Wait for an immediate task's final result during creation:
+
+```bash
+aicompare-webbridge task create --query "北京天气" --sites "豆包,元宝" --mode immediate --wait
+```
+
+Or wait later by task ID:
+
+```bash
+aicompare-webbridge task wait task_<id>
+```
+
+For a daily scheduled task, use `task wait <task_id>` when you want the CLI to remain open until its next run finishes. The Bridge daemon must remain running to receive the completion callback. Scheduled tasks use the extension's local-time alarm and Chrome must be running when due.
+
+When the extension task page is already open, subsequent task creations reuse that tab and close the newly opened duplicate.
 
 ## Packaging note
 
